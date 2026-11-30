@@ -28,6 +28,7 @@ export type MonitoringData = {
   traceSourceAvailable: boolean
   traceQueryFailed: boolean
   services: string[]
+  internalServices: { name: string; status: number | null }[]
 }
 export type RangeKey = '1h' | '6h' | '24h'
 export type MonitoringRequest = { imageFilter?: string; service?: string; range?: RangeKey }

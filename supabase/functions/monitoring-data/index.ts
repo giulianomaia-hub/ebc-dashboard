@@ -8,7 +8,7 @@ const cors = {
 }
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
 function escapePromRegex(value: string) { return value.replace(/[\\.*+?^${}()|[\]]/g, '\\$&') }
-type Field = { name: string; labels?: Record<string,string>; type?: string }
+type Field = { name: string; labels?: Record<string,string>; type?: string; config?: { displayName?: string; unit?: string } }
 type Frame = { schema?: { fields?: Field[] }; data?: { values?: unknown[][] } }
 type QueryResult = { results?: Record<string, { frames?: Frame[]; error?: string }> }
 type TraceRow = { traceId: string; startTime: number; durationMs: number; error: boolean }
@@ -17,21 +17,38 @@ function jaegerRows(frames: Frame[]): TraceRow[] {
   for (const frame of frames) {
     const fields = frame.schema?.fields ?? []
     const columns = frame.data?.values ?? []
-    const idx = (names: string[]) => fields.findIndex(f => names.includes(f.name.toLowerCase()))
-    const idI = idx(['traceid', 'trace id', 'trace_id'])
-    const timeI = idx(['starttime', 'start time', 'start_time', 'time'])
-    const durI = idx(['duration', 'durationus', 'duration (µs)', 'duration (us)'])
-    const errorI = idx(['error', 'iserror', 'is_error'])
+    const normalized = (value: string) => value.toLowerCase().replace(/[\s_()-]/g, '')
+    const idx = (names: string[]) => fields.findIndex(f => names.includes(normalized(f.name)) || names.includes(normalized(f.config?.displayName ?? '')))
+    const idI = idx(['traceid'])
+    const timeI = idx(['starttime', 'time'])
+    const durI = idx(['duration', 'durationus', 'durationµs', 'durationms'])
+    const errorI = idx(['error', 'iserror'])
     const n = Math.max(0, ...columns.map(c => c?.length ?? 0))
     for (let i = 0; i < n; i++) {
-      const rawId = idI >= 0 ? columns[idI]?.[i] : `${frame.schema?.fields?.[0]?.name ?? 'trace'}-${i}`
-      const rawTime = timeI >= 0 ? columns[timeI]?.[i] : Date.now()
-      const rawDuration = durI >= 0 ? Number(columns[durI]?.[i]) : NaN
+      const rawId = idI >= 0 ? columns[idI]?.[i] : undefined
+      if (rawId == null || String(rawId).length === 0) continue
+      const rawTime = timeI >= 0 ? columns[timeI]?.[i] : undefined
+      const rawDuration = durI >= 0 ? columns[durI]?.[i] : undefined
+      let startTime = typeof rawTime === 'string' && !/^\d+(\.\d+)?$/.test(rawTime)
+        ? Date.parse(rawTime)
+        : Number(rawTime)
+      if (Number.isFinite(startTime)) {
+        startTime = startTime > 1e17 ? startTime / 1e6 : startTime > 1e14 ? startTime / 1000 : startTime > 1e11 ? startTime : startTime * 1000
+      }
+      let durationMs = Number(rawDuration)
+      if (!Number.isFinite(durationMs) && typeof rawDuration === 'string') {
+        const match = rawDuration.trim().match(/^([0-9]+(?:\.[0-9]+)?)\s*(ns|µs|us|ms|s)?$/i)
+        if (match) {
+          const amount = Number(match[1]), unit = (match[2] ?? fields[durI]?.config?.unit ?? 'µs').toLowerCase()
+          durationMs = unit === 'ns' ? amount / 1e6 : unit === 'ms' ? amount : unit === 's' ? amount * 1000 : amount / 1000
+        }
+      } else if (Number.isFinite(durationMs)) {
+        const unit = (fields[durI]?.config?.unit ?? '').toLowerCase()
+        durationMs = unit === 'ns' ? durationMs / 1e6 : unit === 'ms' ? durationMs : unit === 's' ? durationMs * 1000 : durationMs / 1000
+      }
+      if (!Number.isFinite(startTime) || !Number.isFinite(durationMs)) continue
       const rawError = errorI >= 0 ? columns[errorI]?.[i] : false
-      const t = Number(rawTime)
-      const startTime = Number.isFinite(t) ? (t > 1e17 ? t / 1e6 : t > 1e14 ? t / 1000 : t > 1e11 ? t : t * 1000) : Date.now()
-      if (!Number.isFinite(rawDuration)) continue
-      rows.push({ traceId: String(rawId), startTime, durationMs: rawDuration / 1000, error: rawError === true || String(rawError).toLowerCase() === 'true' })
+      rows.push({ traceId: String(rawId), startTime, durationMs, error: rawError === true || String(rawError).toLowerCase() === 'true' })
     }
   }
   return rows
@@ -159,8 +176,10 @@ Deno.serve(async (req) => {
       if (item?.error) console.error(`Grafana Prometheus ${ref}:`, item.error)
     }
 
-    // Jaeger é consultado em uma segunda chamada independente. Erros nessa
-    // integração ficam restritos ao painel de traces.
+    // Jaeger é consultado separadamente do Prometheus. Quando o portal está
+    // em "Todos os serviços", descobrimos os serviços no próprio datasource
+    // e executamos a busca para cada um, pois a variável $service do Grafana
+    // não é expandida automaticamente pela API.
     let jaegerUid: string | null = null
     let traceQueryFailed = false
     try {
@@ -180,23 +199,60 @@ Deno.serve(async (req) => {
     }
 
     if (jaegerUid) {
-      const jaegerQuery = (refId: string, tags: string) => ({
-        refId,
-        datasource: { type: 'jaeger', uid: jaegerUid },
-        queryType: 'search',
-        service: rawService,
-        operation: '',
-        tags,
-        minDuration: '',
-        maxDuration: '',
-        limit: 100
-      })
-      // Mantidos exatamente os filtros informados nas capturas do Grafana.
-      const jaegerQueries = [
-        jaegerQuery('T', 'http.status_code=200 error=true'),
-        jaegerQuery('E2', 'error=true')
-      ]
       try {
+        let serviceNamesForJaeger: string[] = rawService ? [rawService] : []
+        if (!rawService) {
+          const servicesUrl = `${grafanaBase}/api/datasources/proxy/uid/${encodeURIComponent(jaegerUid)}/api/services`
+          const servicesResponse = await fetch(servicesUrl, {
+            headers: { Authorization: `Bearer ${grafanaToken}`, Accept: 'application/json' }
+          })
+          const servicesText = await servicesResponse.text()
+          if (!servicesResponse.ok) {
+            console.error('Jaeger service discovery failed', servicesResponse.status, servicesText.slice(0, 4000))
+            throw new Error(`Não foi possível listar serviços Jaeger (HTTP ${servicesResponse.status}).`)
+          }
+          const servicesPayload = JSON.parse(servicesText) as unknown
+          const serviceList = Array.isArray(servicesPayload)
+            ? servicesPayload
+            : (servicesPayload as { data?: unknown[]; services?: unknown[] })?.data
+              ?? (servicesPayload as { services?: unknown[] })?.services
+              ?? []
+          serviceNamesForJaeger = serviceList
+            .map(item => typeof item === 'string' ? item : (item as { name?: string })?.name)
+            .filter((name): name is string => typeof name === 'string' && name.length > 0)
+        }
+
+        if (!serviceNamesForJaeger.length) {
+          throw new Error('O datasource Jaeger não retornou serviços para consulta.')
+        }
+
+        // Consulta geral sem filtro para total e latências; consulta separada
+        // com error=true para contar apenas traces com erro.
+        const jaegerQueries = serviceNamesForJaeger.flatMap((serviceName, index) => ([
+          {
+            refId: `T${index}`,
+            datasource: { type: 'jaeger', uid: jaegerUid },
+            queryType: 'search',
+            service: serviceName,
+            operation: '',
+            tags: '',
+            minDuration: '',
+            maxDuration: '',
+            limit: 100
+          },
+          {
+            refId: `E${index}`,
+            datasource: { type: 'jaeger', uid: jaegerUid },
+            queryType: 'search',
+            service: serviceName,
+            operation: '',
+            tags: 'error=true',
+            minDuration: '',
+            maxDuration: '',
+            limit: 100
+          }
+        ]))
+
         const jaegerResponse = await fetch(`${grafanaBase}/api/ds/query`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${grafanaToken}`, 'Content-Type': 'application/json' },
@@ -205,19 +261,33 @@ Deno.serve(async (req) => {
         const jaegerText = await jaegerResponse.text()
         if (!jaegerResponse.ok) {
           console.error('Grafana Jaeger query failed', jaegerResponse.status, jaegerText.slice(0, 4000))
-          traceQueryFailed = true
-        } else {
-          const jaegerResult = JSON.parse(jaegerText) as QueryResult
-          for (const [ref, item] of Object.entries(jaegerResult.results ?? {})) {
-            if (item?.error) {
-              console.error(`Grafana Jaeger ${ref}:`, item.error)
-              traceQueryFailed = true
-            }
+          throw new Error(`Consulta Jaeger falhou (HTTP ${jaegerResponse.status}).`)
+        }
+
+        const jaegerResult = JSON.parse(jaegerText) as QueryResult
+        const traceFrames: Frame[] = []
+        const errorFrames: Frame[] = []
+        for (let i = 0; i < serviceNamesForJaeger.length; i++) {
+          const traceResult = jaegerResult.results?.[`T${i}`]
+          const errorResult = jaegerResult.results?.[`E${i}`]
+          if (traceResult?.error) {
+            console.error(`Grafana Jaeger T${i} (${serviceNamesForJaeger[i]}):`, traceResult.error)
+            throw new Error(`Falha na busca de traces do serviço ${serviceNamesForJaeger[i]}.`)
           }
-          result.results = { ...(result.results ?? {}), ...(jaegerResult.results ?? {}) }
+          if (errorResult?.error) {
+            console.error(`Grafana Jaeger E${i} (${serviceNamesForJaeger[i]}):`, errorResult.error)
+            throw new Error(`Falha na busca de erros do serviço ${serviceNamesForJaeger[i]}.`)
+          }
+          traceFrames.push(...(traceResult?.frames ?? []))
+          errorFrames.push(...(errorResult?.frames ?? []))
+        }
+        result.results = {
+          ...(result.results ?? {}),
+          T: { frames: traceFrames },
+          E2: { frames: errorFrames }
         }
       } catch (e) {
-        console.error('Jaeger query exception:', e)
+        console.error('Jaeger query failed:', e)
         traceQueryFailed = true
       }
     } else {
@@ -250,7 +320,8 @@ Deno.serve(async (req) => {
       cpuByImage:seriesByName(framesFor(result,'G')),memoryByImage:seriesByName(framesFor(result,'H')).map(x=>({...x,value:x.value/1024/1024})),
       table:names.map(name=>({name,memory:memoryMap.get(name)??0,cpu:cpuMap.get(name)??0})).sort((a,b)=>b.memory-a.memory),
       requestsPerSecond:lastValue(framesFor(result,'K')),errorRate:lastValue(framesFor(result,'L')),services:serviceNames,
-      requestsByService:timeSeries(framesFor(result,'M')),errorsByService:timeSeries(framesFor(result,'N')),latencyP95:timeSeries(framesFor(result,'O')),latencyP99:timeSeries(framesFor(result,'P')),traces,traceSourceAvailable:Boolean(jaegerUid),traceQueryFailed
+      requestsByService:timeSeries(framesFor(result,'M')),errorsByService:timeSeries(framesFor(result,'N')),latencyP95:timeSeries(framesFor(result,'O')),latencyP99:timeSeries(framesFor(result,'P')),traces,traceSourceAvailable:Boolean(jaegerUid),traceQueryFailed,
+      internalServices:seriesByName(framesFor(result,'Q')).map(item=>({name:item.name,status:Number.isFinite(item.value)?item.value:null}))
     })
   } catch(error) { console.error(error); return json({error:'Erro interno ao consultar o monitoramento.'},500) }
 })
