@@ -274,3 +274,13 @@
 .internal-note{margin-top:12px;padding-top:10px}
 @media(max-width:900px){.internal-service-list{grid-template-columns:1fr}.internal-row-detail{display:none}}
 @media(max-width:700px){.internal-toolbar{align-items:stretch;flex-direction:column}.internal-search input{width:100%}.internal-summary.compact .internal-summary-card{padding:9px}.internal-summary.compact .internal-summary-card strong{font-size:19px}.internal-service-row{min-height:36px}}
+
+/* Automatic dashboard tab rotation controls */
+.rotation-indicator{display:flex;align-items:center;gap:8px;color:#91a3ba;font-size:11px;white-space:nowrap}
+.rotation-dot{width:7px;height:7px;border-radius:50%;background:#77869a;display:inline-block}
+.rotation-dot.active{background:#42c5a9;box-shadow:0 0 0 4px #42c5a91b}
+.rotation-button{display:inline-flex;align-items:center;justify-content:center;gap:7px;padding:9px 11px;border:1px solid #2b4056;border-radius:8px;background:#142235;color:#c2d0df;font-size:11px;font-weight:600;white-space:nowrap}
+.rotation-button:hover{background:#1a3044;border-color:#3a6275}
+.next-tab-button{padding-inline:10px}
+@media(max-width:900px){.rotation-indicator{display:none}}
+@media(max-width:700px){.top-actions{gap:6px}.rotation-button{padding:9px}.rotation-button span{display:none}.next-tab-button{display:none}.refresh-button{padding:9px 10px;font-size:0}.refresh-button svg{margin:0}}
