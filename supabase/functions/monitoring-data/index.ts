@@ -156,7 +156,9 @@ Deno.serve(async (req) => {
       common(`label_replace(sum by (image) (rate(container_cpu_usage_seconds_total{job="cadvisor", image=~"${imageRegex}"}[5m])) * 100, "app", "$1", "image", ".*/([^/:]+):.*")`,'J'),
       common(`sum(${reqExpr})`,'K'),
       common(`100 * sum((sum by (job) (rate(http_server_duration_milliseconds_count{job=~"${serviceRegex}",http_status_code=~"5.."}[5m]))) or (sum by (job) (rate(http_server_request_duration_seconds_count{job=~"${serviceRegex}",http_response_status_code=~"5.."}[5m])))) / sum((sum by (job) (rate(http_server_duration_milliseconds_count{job=~"${serviceRegex}"}[5m]))) or (sum by (job) (rate(http_server_request_duration_seconds_count{job=~"${serviceRegex}"}[5m]))))`,'L'),
-      common(reqExpr,'M',false),common(errExpr,'N',false),common(p95,'O',false),common(p99,'P',false)
+      common(reqExpr,'M',false),common(errExpr,'N',false),common(p95,'O',false),common(p99,'P',false),
+      // Disponibilidade dos serviços internos: mesma consulta do painel Grafana.
+      common('max by (app) (probe_success{job="blackbox-interno"})','Q')
     ]
     // Consulta Prometheus isoladamente: uma falha no Jaeger não pode derrubar
     // os indicadores de infraestrutura.

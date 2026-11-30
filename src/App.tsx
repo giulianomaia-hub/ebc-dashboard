@@ -75,25 +75,39 @@ function TracePanel({ traces, sourceAvailable, queryFailed }: { traces: Monitori
 }
 
 function InternalServicesPanel({ services, loading, demo }: { services: MonitoringData['internalServices']; loading: boolean; demo: boolean }) {
+  const [filter, setFilter] = useState<'all'|'up'|'down'|'unknown'>('all')
+  const [search, setSearch] = useState('')
   const up = services.filter(s => s.status === 1).length
   const down = services.filter(s => s.status === 0).length
   const noData = services.filter(s => s.status !== 0 && s.status !== 1).length
   const ordered = [...services].sort((a,b)=>a.name.localeCompare(b.name,'pt-BR'))
+  const visible = ordered.filter(item => {
+    const state = item.status === 1 ? 'up' : item.status === 0 ? 'down' : 'unknown'
+    return (filter === 'all' || state === filter) && item.name.toLocaleLowerCase('pt-BR').includes(search.trim().toLocaleLowerCase('pt-BR'))
+  })
   return <>
-    <div className="internal-summary">
-      <div className="internal-summary-card"><span>Serviços monitorados</span><strong>{services.length}</strong><small>Blackbox interno</small></div>
-      <div className="internal-summary-card good"><span>Em operação</span><strong>{up}</strong><small>probe_success = 1</small></div>
-      <div className="internal-summary-card bad"><span>Fora do ar</span><strong>{down}</strong><small>probe_success = 0</small></div>
-      <div className="internal-summary-card neutral"><span>Sem dados</span><strong>{noData}</strong><small>Sem amostra disponível</small></div>
+    <div className="internal-summary compact">
+      <div className="internal-summary-card"><span>Monitorados</span><strong>{services.length}</strong></div>
+      <div className="internal-summary-card good"><span>No ar</span><strong>{up}</strong></div>
+      <div className="internal-summary-card bad"><span>Fora do ar</span><strong>{down}</strong></div>
+      <div className="internal-summary-card neutral"><span>Sem dados</span><strong>{noData}</strong></div>
     </div>
     <div className="panel internal-services-panel">
-      <div className="panel-title"><div><strong>Disponibilidade dos serviços internos</strong><span>Verificação executada diretamente no ambiente interno · atualização a cada 60 segundos</span></div><ShieldCheck size={18}/></div>
-      {loading && !services.length ? <div className="internal-empty">Carregando estado dos serviços…</div> : !services.length ? <div className="internal-empty">Nenhum serviço retornado pela consulta Prometheus <code>probe_success</code>.</div> : <div className="internal-service-grid">{ordered.map(item=>{
+      <div className="panel-title"><div><strong>Disponibilidade dos serviços internos</strong><span>Verificação no ambiente interno · atualização a cada 60 segundos</span></div><ShieldCheck size={18}/></div>
+      <div className="internal-toolbar">
+        <div className="internal-filter-group" role="group" aria-label="Filtrar serviços">
+          {([{key:'all',label:`Todos (${services.length})`},{key:'up',label:`No ar (${up})`},{key:'down',label:`Fora do ar (${down})`},{key:'unknown',label:`Sem dados (${noData})`}] as const).map(option =>
+            <button type="button" key={option.key} className={`internal-filter ${filter===option.key?'active':''}`} onClick={()=>setFilter(option.key)}>{option.label}</button>
+          )}
+        </div>
+        <label className="internal-search"><span className="sr-only">Buscar serviço</span><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Buscar serviço..." /></label>
+      </div>
+      {loading && !services.length ? <div className="internal-empty">Carregando estado dos serviços…</div> : !services.length ? <div className="internal-empty">Nenhum serviço retornado pela consulta Prometheus <code>probe_success</code>.</div> : !visible.length ? <div className="internal-empty">Nenhum serviço corresponde ao filtro selecionado.</div> : <div className="internal-service-list">{visible.map(item=>{
         const state = item.status === 1 ? 'up' : item.status === 0 ? 'down' : 'unknown'
         const label = state === 'up' ? 'NO AR' : state === 'down' ? 'FORA DO AR' : 'SEM DADOS'
-        return <div className={`internal-service-card ${state}`} key={item.name}><div className="internal-service-head"><span className="internal-status-dot"/><span className="internal-service-state">{label}</span></div><strong>{item.name}</strong><small>{state === 'up' ? 'Serviço respondendo' : state === 'down' ? 'Falha na verificação interna' : 'Métrica indisponível'}</small></div>
+        const detail = state === 'up' ? 'Serviço respondendo' : state === 'down' ? 'Falha na verificação interna' : 'Métrica indisponível'
+        return <div className={`internal-service-row ${state}`} key={item.name}><span className="internal-row-dot"/><strong>{item.name}</strong><span className="internal-row-detail">{detail}</span><span className="internal-row-state">{label}</span></div>
       })}</div>}
-      <div className="internal-legend"><span><i className="up"/>NO AR</span><span><i className="down"/>FORA DO AR</span><span><i className="unknown"/>SEM DADOS</span></div>
       <div className="internal-note">Teste feito diretamente em cada serviço, dentro do servidor. Se um site público cair, mas o serviço interno continuar verde, o problema pode estar no caminho de acesso (Cloudflare ou proxy), e não na aplicação.{demo ? ' Prévia visual com dados fictícios.' : ''}</div>
     </div>
   </>
