@@ -130,6 +130,49 @@ Deno.serve(async (req) => {
     const grafanaUrl=Deno.env.get('GRAFANA_URL'),grafanaToken=Deno.env.get('GRAFANA_SERVICE_ACCOUNT_TOKEN'),datasourceUid=Deno.env.get('GRAFANA_DATASOURCE_UID')??'prometheus'
     if(!grafanaUrl||!grafanaToken)return json({error:'Integração Grafana ainda não configurada no backend.'},503)
     const body=await req.json().catch(()=>({}))
+    if (body?.action === 'infrastructure-report') {
+      const startMs = Date.parse(String(body.start ?? ''))
+      const endMs = Date.parse(String(body.end ?? ''))
+      const nowMs = Date.now()
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs || endMs > nowMs + 60_000) {
+        return json({ error: 'Informe um período válido, com início anterior ao fim e sem datas futuras.' }, 400)
+      }
+      const periodMs = endMs - startMs
+      if (periodMs < 60 * 60_000 || periodMs > 30 * 24 * 60 * 60_000) {
+        return json({ error: 'O período do relatório deve ser de no mínimo 1 hora e no máximo 30 dias.' }, 400)
+      }
+      const hours = Math.max(1, Math.ceil(periodMs / 3_600_000))
+      const totalMinutes = Math.max(60, Math.ceil(periodMs / 60_000))
+      const windowRange = `${Math.floor(totalMinutes / 60)}h${totalMinutes % 60}m`
+      const base = grafanaUrl.replace(/\/$/,'')
+      const reportQueries = [
+        {refId:'CPU',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time((100 - avg by (instance) (rate(node_cpu_seconds_total{job=\"node-exporter\",mode=\"idle\"}[5m])) * 100)[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'MEM',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time(((1 - (node_memory_MemAvailable_bytes{job=\"node-exporter\"} / node_memory_MemTotal_bytes{job=\"node-exporter\"})) * 100)[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'DISK',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time(((1 - (node_filesystem_avail_bytes{job=\"node-exporter\",mountpoint=\"/\"} / node_filesystem_size_bytes{job=\"node-exporter\",mountpoint=\"/\"})) * 100)[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'REQ',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time((sum(rate(http_server_duration_milliseconds_count[5m])) or sum(rate(http_server_request_duration_seconds_count[5m])))[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'ERR',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time((100 * (sum(rate(http_server_duration_milliseconds_count{http_status_code=~\"5..\"}[5m])) or sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~\"5..\"}[5m]))) / (sum(rate(http_server_duration_milliseconds_count[5m])) or sum(rate(http_server_request_duration_seconds_count[5m]))))[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'P95',datasource:{type:'prometheus',uid:datasourceUid},expr:`max_over_time(((histogram_quantile(0.95, sum by (le) (rate(http_server_duration_milliseconds_bucket[5m]))) or (1000 * histogram_quantile(0.95, sum by (le) (rate(http_server_request_duration_seconds_bucket[5m])))))[${windowRange}:5m]))`,instant:true,range:false,format:'time_series'},
+        {refId:'P99',datasource:{type:'prometheus',uid:datasourceUid},expr:`max_over_time(((histogram_quantile(0.99, sum by (le) (rate(http_server_duration_milliseconds_bucket[5m]))) or (1000 * histogram_quantile(0.99, sum by (le) (rate(http_server_request_duration_seconds_bucket[5m])))))[${windowRange}:5m]))`,instant:true,range:false,format:'time_series'},
+        {refId:'SVC_UP',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time(probe_success{job=\"blackbox-interno\"}[${windowRange}]) * 100`,instant:true,range:false,format:'time_series'},
+        {refId:'SVC_MIN',datasource:{type:'prometheus',uid:datasourceUid},expr:`min_over_time(probe_success{job=\"blackbox-interno\"}[${windowRange}])`,instant:true,range:false,format:'time_series'},
+        {refId:'CONTAINERS',datasource:{type:'prometheus',uid:datasourceUid},expr:`max_over_time((count(count by (id) (container_last_seen{job=\"cadvisor\",image!=\"\",id!=\"/\"} > time() - 120))[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'RX',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time((sum(rate(node_network_receive_bytes_total{job=\"node-exporter\",device!=\"lo\"}[5m])))[${windowRange}:5m])`,instant:true,range:false,format:'time_series'},
+        {refId:'TX',datasource:{type:'prometheus',uid:datasourceUid},expr:`avg_over_time((sum(rate(node_network_transmit_bytes_total{job=\"node-exporter\",device!=\"lo\"}[5m])))[${windowRange}:5m])`,instant:true,range:false,format:'time_series'}
+      ]
+      const reportResponse = await fetch(`${base}/api/ds/query`, {method:'POST',headers:{Authorization:`Bearer ${grafanaToken}`,'Content-Type':'application/json'},body:JSON.stringify({from:String(startMs),to:String(endMs),queries:reportQueries})})
+      if (!reportResponse.ok) {
+        const detail = await reportResponse.text()
+        console.error('Grafana report query failed', reportResponse.status, detail.slice(0,3000))
+        return json({error:`Falha ao consultar o histórico no Prometheus (HTTP ${reportResponse.status}).`},502)
+      }
+      const reportResult = await reportResponse.json() as QueryResult
+      const reportValue = (ref:string) => seriesByName(framesFor(reportResult,ref)).map(row=>({name:row.name,value:Number.isFinite(row.value)?row.value:null}))
+      const serviceUptime = reportValue('SVC_UP')
+      const serviceMinimum = new Map(reportValue('SVC_MIN').map(row=>[row.name,row.value]))
+      const services = serviceUptime.map(row=>({name:row.name,availability:row.value,hadOutage:serviceMinimum.get(row.name) === 0,estimatedDowntimeHours:row.value==null?null:((100-row.value)/100)*(periodMs/3_600_000)}))
+      const metric = (ref:string) => { const rows=reportValue(ref); return rows.length ? rows.reduce((sum,row)=>sum+(row.value??0),0)/rows.length : null }
+      return json({report:{start:new Date(startMs).toISOString(),end:new Date(endMs).toISOString(),generatedAt:new Date().toISOString(),periodHours:hours,metrics:{cpuAverage:metric('CPU'),memoryAverage:metric('MEM'),diskAverage:metric('DISK'),requestsPerSecondAverage:metric('REQ'),http5xxAverage:metric('ERR'),latencyP95Maximum:metric('P95'),latencyP99Maximum:metric('P99'),containersMaximum:metric('CONTAINERS'),networkReceiveBytesPerSecond:metric('RX'),networkTransmitBytesPerSecond:metric('TX')},services,serviceCount:services.length,servicesWithOutage:services.filter(x=>x.hadOutage).length,queryErrors:Object.entries(reportResult.results??{}).filter(([,v])=>v.error).map(([k,v])=>({query:k,error:v.error}))}})
+    }
     const rawImage=typeof body.imageFilter==='string'?body.imageFilter.trim().slice(0,80):''
     const rawService=typeof body.service==='string'?body.service.trim().slice(0,100):''
     const imageRegex=rawImage?`.*${escapePromRegex(rawImage)}.*`:'.*'

@@ -45,3 +45,20 @@ export async function loadMonitoring(options: MonitoringRequest = {}): Promise<M
   if (data?.error) throw new Error(data.error)
   return data as MonitoringData
 }
+
+
+export type InfrastructureReport = {
+  start: string; end: string; generatedAt: string; periodHours: number;
+  metrics: { cpuAverage:number|null; memoryAverage:number|null; diskAverage:number|null; requestsPerSecondAverage:number|null; http5xxAverage:number|null; latencyP95Maximum:number|null; latencyP99Maximum:number|null; containersMaximum:number|null; networkReceiveBytesPerSecond:number|null; networkTransmitBytesPerSecond:number|null };
+  services: { name:string; availability:number|null; hadOutage:boolean; estimatedDowntimeHours:number|null }[];
+  serviceCount:number; servicesWithOutage:number; queryErrors:{query:string;error:string}[];
+}
+export async function loadInfrastructureReport(start:string,end:string):Promise<InfrastructureReport>{
+  if(!supabase) throw new Error('Relatórios exigem conexão autenticada com o Supabase.')
+  const {data:{session}}=await supabase.auth.getSession()
+  if(!session) throw new Error('Sua sessão expirou. Entre novamente.')
+  const {data,error}=await supabase.functions.invoke('monitoring-data',{body:{action:'infrastructure-report',start,end},headers:{Authorization:`Bearer ${session.access_token}`}})
+  if(error) throw new Error(error.message||'Falha ao gerar relatório.')
+  if(data?.error) throw new Error(data.error)
+  return data.report as InfrastructureReport
+}
